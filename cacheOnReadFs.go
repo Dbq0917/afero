@@ -1,7 +1,12 @@
 package afero
 
 import (
+	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -23,10 +28,18 @@ type CacheOnReadFs struct {
 	base      Fs
 	layer     Fs
 	cacheTime time.Duration
+
+	mu    sync.Mutex
+	fills map[string]*cacheFill
 }
 
 func NewCacheOnReadFs(base Fs, layer Fs, cacheTime time.Duration) Fs {
 	return &CacheOnReadFs{base: base, layer: layer, cacheTime: cacheTime}
+}
+
+type cacheFill struct {
+	done chan struct{}
+	err  error
 }
 
 type cacheState int
@@ -72,11 +85,124 @@ func (u *CacheOnReadFs) cacheStatus(name string) (state cacheState, fi os.FileIn
 }
 
 func (u *CacheOnReadFs) copyToLayer(name string) error {
-	return copyToLayer(u.base, u.layer, name)
+	return u.fill(name, func() error {
+		bh, err := u.base.Open(name)
+		if err != nil {
+			return err
+		}
+		defer bh.Close()
+
+		return copyFileAtomic(u.layer, name, bh)
+	})
 }
 
 func (u *CacheOnReadFs) copyFileToLayer(name string, flag int, perm os.FileMode) error {
-	return copyFileToLayer(u.base, u.layer, name, flag, perm)
+	return u.fill(name, func() error {
+		bh, err := u.base.OpenFile(name, flag, perm)
+		if err != nil {
+			return err
+		}
+		defer bh.Close()
+
+		return copyFileAtomic(u.layer, name, bh)
+	})
+}
+
+func (u *CacheOnReadFs) fill(name string, copy func() error) error {
+	for {
+		u.mu.Lock()
+		if f := u.fills[name]; f != nil {
+			u.mu.Unlock()
+			<-f.done
+			return f.err
+		}
+
+		// The caller may have observed a miss or a stale entry before another
+		// goroutine finished filling it. Re-check while holding the fill lock
+		// so that only one fill can be started for a path.
+		st, _, err := u.cacheStatus(name)
+		if err != nil {
+			u.mu.Unlock()
+			return err
+		}
+		if st == cacheHit || st == cacheLocal {
+			u.mu.Unlock()
+			return nil
+		}
+
+		if u.fills == nil {
+			u.fills = make(map[string]*cacheFill)
+		}
+		f := &cacheFill{done: make(chan struct{})}
+		u.fills[name] = f
+		u.mu.Unlock()
+
+		err = copy()
+
+		u.mu.Lock()
+		f.err = err
+		close(f.done)
+		delete(u.fills, name)
+		u.mu.Unlock()
+		return err
+	}
+}
+
+var cacheTempSeq atomic.Uint64
+
+func cacheTempName(name string) string {
+	return fmt.Sprintf("%s.afero-cache-%d-%d", name, os.Getpid(), cacheTempSeq.Add(1))
+}
+
+// copyFileAtomic writes the file under a private name and renames it into
+// place only after the full contents have been written and verified. Readers
+// can therefore never observe a partially filled cache entry, and an
+// interrupted fill leaves only an unreferenced temporary file.
+func copyFileAtomic(layer Fs, name string, bh File) error {
+	dir := filepath.Dir(name)
+	exists, err := Exists(layer, dir)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		if err := layer.MkdirAll(dir, 0o777); err != nil {
+			return err
+		}
+	}
+
+	tmpName := cacheTempName(name)
+	lh, err := layer.Create(tmpName)
+	if err != nil {
+		return err
+	}
+
+	n, err := io.Copy(lh, bh)
+	if err != nil {
+		lh.Close()
+		layer.Remove(tmpName)
+		return err
+	}
+
+	bi, err := bh.Stat()
+	if err != nil || bi.Size() != n {
+		lh.Close()
+		layer.Remove(tmpName)
+		return syscall.EIO
+	}
+
+	if err := lh.Close(); err != nil {
+		layer.Remove(tmpName)
+		return err
+	}
+	if err := layer.Chtimes(tmpName, bi.ModTime(), bi.ModTime()); err != nil {
+		layer.Remove(tmpName)
+		return err
+	}
+	if err := layer.Rename(tmpName, name); err != nil {
+		layer.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (u *CacheOnReadFs) Chtimes(name string, atime, mtime time.Time) error {
